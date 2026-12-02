@@ -4,3 +4,4 @@ data/wa-auth/
 public/generated-cvs/*.pdf
 data/sent-contacts.json
 data/seen-portal-offers.json
+data/offers-history.json

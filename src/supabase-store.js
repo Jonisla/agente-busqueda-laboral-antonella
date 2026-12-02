@@ -148,8 +148,10 @@ function historySignature(record) {
 
 function mergeHistories(remote, local) {
   const byId = new Map();
+  // Supabase es la fuente de verdad: pisa cualquier copia local vieja
+  // (el archivo del repo puede venir desactualizado tras un deploy).
+  for (const record of local) byId.set(record.id, record);
   for (const record of remote) byId.set(record.id, record);
-  for (const record of local) byId.set(record.id, record); // el disco local gana si tiene cambios sin subir
   return Array.from(byId.values())
     .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
     .slice(0, HISTORY_LIMIT);
