@@ -9,7 +9,9 @@ const {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   Browsers,
-  makeCacheableSignalKeyStore
+  makeCacheableSignalKeyStore,
+  normalizeMessageContent,
+  proto
 } = require('@whiskeysockets/baileys');
 
 const {
@@ -184,6 +186,28 @@ class WhatsAppJobAssistant {
     this.configPath = path.join(__dirname, '..', 'data', 'wa-config.json');
     this.reconnectTimer = null;
     this.starting = null;
+    this.watchdogTimer = null;
+    this.forceReconnecting = false;
+    // Diagnóstico en vivo: se expone en /api/status (whatsapp.diag) para saber
+    // si el socket está sano aunque el panel diga "conectado".
+    this.diag = {
+      startedAt: new Date().toISOString(),
+      connectedAt: null,
+      lastEventAt: null,
+      lastIncomingAt: null,
+      upserts: 0,
+      messagesSeen: 0,
+      decryptFailures: 0,
+      lastDecryptFailureAt: null,
+      statusReplies: 0,
+      lastStatusReply: null,
+      reconnects: 0,
+      lastReconnectReason: null,
+      lastPingAt: null,
+      lastPingOk: null,
+      lastConnectionUpdate: null,
+      recent: []
+    };
     this.loadConfig();
   }
 
@@ -242,7 +266,11 @@ class WhatsAppJobAssistant {
       notifyNumber: this.notifyNumber,
       autoMonitorKeywords: this.autoMonitorKeywords,
       autoApplyEnabled: this.autoApplyEnabled,
-      monitoredChats: Array.from(this.monitoredChats.values())
+      monitoredChats: Array.from(this.monitoredChats.values()),
+      diag: {
+        ...this.diag,
+        uptimeSec: Math.floor(process.uptime())
+      }
     };
   }
 
@@ -274,11 +302,23 @@ class WhatsAppJobAssistant {
     const connected = this.status === 'connected';
     const number = this.connectedUser?.id ? this.connectedUser.id.split(':')[0] : '—';
 
+    let lastIncoming = 'sin mensajes nuevos todavía';
+    if (this.diag.lastIncomingAt) {
+      lastIncoming = new Date(this.diag.lastIncomingAt).toLocaleString('es-AR', {
+        timeZone: 'America/Argentina/Buenos_Aires',
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    }
+
     const lines = [
       '🟢 *¡Todo bien! Estoy funcionando correctamente* ✅',
       '',
       `⏱ Llevo encendido: *${uptime}*`,
       `${connected ? '📱' : '🔴'} WhatsApp: *${connected ? `conectado` : 'desconectado'}* ${connected ? `(${number})` : ''}`,
+      `📥 Último mensaje recibido: *${lastIncoming}*`,
       `🛰 Última búsqueda automática: *${lastRadar}*`,
       '',
       '📊 *Resumen:*',
@@ -388,7 +428,7 @@ class WhatsAppJobAssistant {
       await originalSaveCreds();
       trackFile(this.authDir, 'creds.json');
     };
-    const silentLogger = pino({ level: 'silent' });
+    const baileysLogger = pino({ level: 'error' });
     let version = [2, 3000, 1023223821];
     try {
       const latest = await fetchLatestBaileysVersion();
@@ -399,9 +439,9 @@ class WhatsAppJobAssistant {
       version,
       auth: {
         creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, silentLogger)
+        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger)
       },
-      logger: silentLogger,
+      logger: baileysLogger,
       printQRInTerminal: false,
       browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
@@ -413,6 +453,12 @@ class WhatsAppJobAssistant {
 
     this.sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
+      this.diag.lastConnectionUpdate = {
+        at: new Date().toISOString(),
+        connection: connection || null,
+        statusCode: lastDisconnect?.error?.output?.statusCode ?? null,
+        reason: lastDisconnect?.error?.message || null
+      };
 
       if (qr) {
         this.status = 'qr';
@@ -422,6 +468,8 @@ class WhatsAppJobAssistant {
       if (connection === 'open') {
         this.status = 'connected';
         this.qrDataUrl = null;
+        this.diag.connectedAt = new Date().toISOString();
+        this.diag.lastEventAt = Date.now();
         this.connectedUser = {
           id: this.sock.user?.id,
           name: this.sock.user?.name || 'WhatsApp Conectado'
@@ -439,6 +487,10 @@ class WhatsAppJobAssistant {
         this.status = 'disconnected';
         this.qrDataUrl = null;
         this.connectedUser = null;
+        console.warn(
+          `[WA] Conexión cerrada (code=${statusCode ?? 'n/a'}, ${lastDisconnect?.error?.message || 'sin detalle'}). ` +
+            (shouldReconnect ? 'Reconectando en 4s...' : 'Dispositivo desvinculado: hay que escanear QR.')
+        );
 
         if (statusCode === DisconnectReason.loggedOut) {
           try {
@@ -462,6 +514,7 @@ class WhatsAppJobAssistant {
 
       for (const msg of messages) {
         try {
+          this.recordUpsert(msg, type);
           await this.handleIncomingMessage(msg);
         } catch (err) {
           console.error('Error procesando mensaje WA:', err.message);
@@ -582,6 +635,146 @@ class WhatsAppJobAssistant {
     return this.getState();
   }
 
+  /**
+   * Guarda una foto de cada mensaje entrante (incluso los que fallan al descifrar).
+   * Es clave para distinguir "no llegan mensajes" de "llegan pero no se descifran".
+   */
+  recordUpsert(msg, type) {
+    this.diag.upserts += 1;
+    this.diag.lastEventAt = Date.now();
+
+    const content = normalizeMessageContent(msg.message) || null;
+    const contentType = content
+      ? Object.keys(content).find(
+          (k) => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage'
+        ) || 'vacio'
+      : 'sin-contenido';
+    const stub = msg.messageStubType ?? null;
+    const isCiphertext = stub === proto.WebMessageInfo.StubType.CIPHERTEXT;
+
+    if (!content || isCiphertext) {
+      this.diag.decryptFailures += 1;
+      this.diag.lastDecryptFailureAt = new Date().toISOString();
+      if (this.diag.decryptFailures <= 5 || this.diag.decryptFailures % 25 === 0) {
+        console.warn(
+          `[WA] ⚠️ Mensaje recibido pero NO se pudo descifrar (total ${this.diag.decryptFailures}). ` +
+            `stub=${stub ?? 'sin contenido'} params=${JSON.stringify(msg.messageStubParameters || [])}`
+        );
+      }
+    } else {
+      this.diag.messagesSeen += 1;
+    }
+
+    const entry = {
+      at: new Date().toISOString(),
+      type,
+      chat: msg.key?.remoteJid || null,
+      fromMe: Boolean(msg.key?.fromMe),
+      contentType,
+      stub
+    };
+    this.diag.recent.unshift(entry);
+    if (this.diag.recent.length > 12) this.diag.recent.length = 12;
+  }
+
+  /** Ping real al servidor de WhatsApp (IQ con respuesta). Devuelve true si respondió. */
+  async pingServer(timeoutMs = 15000) {
+    if (!this.sock || this.status !== 'connected') return false;
+    let timer = null;
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timeout ${timeoutMs}ms`)), timeoutMs);
+      });
+      await Promise.race([this.sock.fetchBlocklist(), timeout]);
+      return true;
+    } catch (e) {
+      console.warn('[WA] Ping al servidor falló:', e.message);
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Vigila la conexión aunque el panel diga "conectado":
+   * 1) hace ping al servidor cada 3 min y
+   * 2) si pasan horas sin recibir ningún mensaje (con 15 canales activos es anómalo),
+   *    fuerza un reinicio del socket.
+   */
+  startWatchdog(intervalMs = 3 * 60 * 1000, silenceMs = 4 * 60 * 60 * 1000) {
+    if (this.watchdogTimer) return;
+    this.watchdogTimer = setInterval(async () => {
+      try {
+        await this.runWatchdog(silenceMs);
+      } catch (e) {
+        console.error('[WA] Error en watchdog:', e.message);
+      }
+    }, intervalMs);
+    if (this.watchdogTimer.unref) this.watchdogTimer.unref();
+  }
+
+  async runWatchdog(silenceMs) {
+    if (this.status !== 'connected' || !this.sock) return;
+
+    const ok = await this.pingServer();
+    this.diag.lastPingAt = new Date().toISOString();
+    this.diag.lastPingOk = ok;
+
+    if (!ok) {
+      await this.forceReconnect('el ping al servidor de WhatsApp falló');
+      return;
+    }
+
+    const last = this.diag.lastEventAt || (this.diag.connectedAt ? Date.parse(this.diag.connectedAt) : null);
+    if (last && Date.now() - last > silenceMs) {
+      const mins = Math.round((Date.now() - last) / 60000);
+      await this.forceReconnect(`sin mensajes entrantes hace ${mins} min`);
+    }
+  }
+
+  /** Cierra el socket actual y abre uno nuevo conservando la sesión guardada. */
+  async forceReconnect(reason = 'manual') {
+    if (this.forceReconnecting) return this.getState();
+    this.forceReconnecting = true;
+    this.diag.reconnects += 1;
+    this.diag.lastReconnectReason = reason;
+    console.warn(`[WA] 🔄 Reiniciando conexión de WhatsApp: ${reason}`);
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    const old = this.sock;
+    this.sock = null;
+    this.status = 'disconnected';
+    this.qrDataUrl = null;
+    this.connectedUser = null;
+
+    try {
+      // Desconectar listeners del socket viejo para que su evento "close"
+      // no pise el estado del socket nuevo.
+      if (old?.ev) {
+        old.ev.removeAllListeners('connection.update');
+        old.ev.removeAllListeners('messages.upsert');
+      }
+      if (old?.ws && typeof old.ws.close === 'function') old.ws.close();
+    } catch (e) {}
+
+    await new Promise((r) => setTimeout(r, 2000));
+
+    try {
+      await this.start();
+    } catch (e) {
+      console.error('[WA] No se pudo reconectar:', e.message);
+      this.status = 'disconnected';
+    } finally {
+      this.forceReconnecting = false;
+    }
+
+    return this.getState();
+  }
+
   async handleIncomingMessage(msg) {
     if (!msg.message) return;
     const msgId = msg.key?.id;
@@ -590,17 +783,23 @@ class WhatsAppJobAssistant {
     const remoteJid = msg.key.remoteJid || '';
     if (remoteJid === 'status@broadcast') return;
 
+    // Desenvuelve mensajes "efímeros" (desaparecen), view-once, editados, etc.
+    const content = normalizeMessageContent(msg.message) || {};
+
     // Ignorar siempre documentos (como los PDFs que envía el bot)
-    if (msg.message.documentMessage || msg.message.documentWithCaptionMessage) return;
+    if (content.documentMessage || content.documentWithCaptionMessage) return;
 
     // Extraer texto del mensaje o caption de imagen
     const text =
-      msg.message.conversation ||
-      msg.message.extendedTextMessage?.text ||
-      msg.message.imageMessage?.caption ||
+      content.conversation ||
+      content.extendedTextMessage?.text ||
+      content.imageMessage?.caption ||
+      content.videoMessage?.caption ||
       '';
 
-    const hasImage = Boolean(msg.message.imageMessage);
+    if (text) this.diag.lastIncomingAt = new Date().toISOString();
+
+    const hasImage = Boolean(content.imageMessage);
 
     // Registrar el canal o grupo si aparece en el tráfico
     if (remoteJid.endsWith('@newsletter') || remoteJid.endsWith('@g.us')) {
@@ -643,13 +842,28 @@ class WhatsAppJobAssistant {
 
     // Comando de estado: "@verificar", "!estado", "#ping" → responde con el reporte del bot
     const isStatusCommand = /(^|\s)[@!#/](verificar|estado|status|ping)\b/i.test(text);
-    if (isStatusCommand && (remoteJid.endsWith('@g.us') || msg.key.fromMe)) {
+    const isGroup = remoteJid.endsWith('@g.us');
+    const isDirect = remoteJid.endsWith('@s.whatsapp.net');
+    if (isStatusCommand && (isGroup || msg.key.fromMe || isDirect)) {
+      console.log(`[WA] Comando de estado recibido de ${remoteJid}: "${text.slice(0, 40)}"`);
       try {
         const report = this.buildStatusReport();
         const sent = await this.sock.sendMessage(remoteJid, { text: report });
         if (sent?.key?.id) this.sentMessageIds.add(sent.key.id);
+        this.diag.statusReplies += 1;
+        this.diag.lastStatusReply = {
+          at: new Date().toISOString(),
+          chat: remoteJid,
+          ok: Boolean(sent?.key?.id)
+        };
       } catch (e) {
         console.error('Error respondiendo @verificar:', e.message);
+        this.diag.lastStatusReply = {
+          at: new Date().toISOString(),
+          chat: remoteJid,
+          ok: false,
+          error: e.message
+        };
       }
       return;
     }

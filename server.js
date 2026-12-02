@@ -452,6 +452,30 @@ app.post('/api/whatsapp/disconnect', async (req, res) => {
   res.json(state);
 });
 
+// Fuerza un reinicio del socket conservando la sesión (útil si quedó "colgado")
+app.post('/api/whatsapp/reconnect', async (req, res) => {
+  try {
+    const state = await waAssistant.forceReconnect('manual desde el panel');
+    res.json({ ok: true, state });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Envía el reporte de estado al grupo sin esperar el mensaje "@verificar"
+app.post('/api/whatsapp/status-report', async (req, res) => {
+  try {
+    if (waAssistant.status !== 'connected') {
+      return res.status(400).json({ error: 'WhatsApp no está conectado. Escaneá el QR primero.' });
+    }
+    const report = waAssistant.buildStatusReport();
+    const delivered = await waAssistant.sendTextToNotify(report);
+    res.json({ ok: delivered, report });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/whatsapp/state', (req, res) => {
   res.json(waAssistant.getState());
 });
@@ -639,6 +663,10 @@ app.listen(PORT, async () => {
   // Reconectar WhatsApp automáticamente al arrancar (la sesión se restaura desde Supabase).
   // Si no hay sesión guardada, queda en estado "qr" esperando el escaneo.
   waAssistant.start().catch((e) => console.error('[WA] No se pudo iniciar automáticamente:', e.message));
+
+  // Vigilante: detecta sockets "colgados" (el panel dice conectado pero no llegan mensajes)
+  // y reinicia la conexión solo.
+  waAssistant.startWatchdog();
 
   // Si todavía no hay ejemplos en el historial, generamos el CV maestro optimizado de muestra
   const history = loadHistory();
