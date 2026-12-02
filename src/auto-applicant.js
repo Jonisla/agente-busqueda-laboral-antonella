@@ -1,7 +1,6 @@
 const fs = require('fs');
-const path = require('path');
 
-const { loadSentContacts, saveSentContacts } = require('./supabase-store');
+const { loadSentContacts, saveSentContacts, loadOfferHistory } = require('./supabase-store');
 
 const BLOCKED_PHONES = new Set([
   '5491165307320', // Antonella
@@ -29,16 +28,13 @@ const SENDER_NAME = 'Antonella Solange Fernández';
  */
 function alreadyContactedInHistory(email, phone) {
   try {
-    const historyPath = path.join(__dirname, '..', 'data', 'offers-history.json');
-    if (fs.existsSync(historyPath)) {
-      const history = JSON.parse(fs.readFileSync(historyPath, 'utf8'));
-      for (const item of history) {
-        if (item.applied) {
-          const itemEmail = (item.analysis?.jobDetails?.contactEmail || '').toLowerCase().trim();
-          const itemPhone = (item.analysis?.jobDetails?.contactPhone || '').replace(/\D/g, '');
-          if (email && itemEmail === email.toLowerCase().trim()) return true;
-          if (phone && itemPhone === phone.replace(/\D/g, '')) return true;
-        }
+    const history = loadOfferHistory();
+    for (const item of history) {
+      if (item.applied) {
+        const itemEmail = (item.analysis?.jobDetails?.contactEmail || '').toLowerCase().trim();
+        const itemPhone = (item.analysis?.jobDetails?.contactPhone || '').replace(/\D/g, '');
+        if (email && itemEmail === email.toLowerCase().trim()) return true;
+        if (phone && itemPhone === phone.replace(/\D/g, '')) return true;
       }
     }
   } catch (e) {}

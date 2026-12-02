@@ -32,20 +32,14 @@ const {
 
 const { generateTailoredPDF } = require('./cv-generator');
 const { MIN_REPORT_SCORE, MIN_AUTOAPPLY_SCORE } = require('./offer-dedupe');
+const { updateOfferHistoryRecord } = require('./supabase-store');
 
-const HISTORY_PATH = path.join(__dirname, '..', 'data', 'offers-history.json');
 const PROFILE_PATH = path.join(__dirname, '..', 'data', 'antonella-profile.json');
 
-/** Actualiza un registro del historial en disco (id, applied, pdf regenerado, etc.). */
+/** Actualiza un registro del historial (id, applied, pdf regenerado, etc.). */
 function updateHistoryRecord(recordId, patch = {}) {
   try {
-    if (!fs.existsSync(HISTORY_PATH)) return false;
-    const history = JSON.parse(fs.readFileSync(HISTORY_PATH, 'utf8'));
-    const idx = history.findIndex((h) => h.id === recordId);
-    if (idx === -1) return false;
-    history[idx] = { ...history[idx], ...patch };
-    fs.writeFileSync(HISTORY_PATH, JSON.stringify(history.slice(0, 100), null, 2));
-    return true;
+    return updateOfferHistoryRecord(recordId, patch);
   } catch (e) {
     console.error('[HISTORY] Error actualizando registro:', e.message);
     return false;

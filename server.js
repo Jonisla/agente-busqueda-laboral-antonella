@@ -9,7 +9,14 @@ const { analyzeOfferAndTailorCV } = require('./src/ai-agent');
 const { generateTailoredPDF, buildCVHtml } = require('./src/cv-generator');
 const { SEARCH_QUERIES, fetchPortalOffers, fetchOfferDetail } = require('./src/portal-scraper');
 const { WhatsAppJobAssistant } = require('./src/whatsapp-bot');
-const { init: initStore, loadSeenPortalIds, saveSeenPortalIds } = require('./src/supabase-store');
+const {
+  init: initStore,
+  loadSeenPortalIds,
+  saveSeenPortalIds,
+  loadOfferHistory,
+  saveOfferHistory,
+  deleteOfferHistoryRecord
+} = require('./src/supabase-store');
 const { loadSentContacts } = require('./src/auto-applicant');
 const {
   MIN_REPORT_SCORE,
@@ -34,25 +41,29 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const PROFILE_PATH = path.join(__dirname, 'data', 'antonella-profile.json');
-const HISTORY_PATH = path.join(__dirname, 'data', 'offers-history.json');
 const ENV_PATH = path.join(__dirname, '.env');
 
 function loadProfile() {
   return JSON.parse(fs.readFileSync(PROFILE_PATH, 'utf8'));
 }
 
+// El historial vive en src/supabase-store.js: memoria + espejo local + Supabase,
+// así no se pierde en cada deploy de Render (el disco es efímero).
 function loadHistory() {
-  if (!fs.existsSync(HISTORY_PATH)) return [];
   try {
-    return JSON.parse(fs.readFileSync(HISTORY_PATH, 'utf8'));
+    return loadOfferHistory();
   } catch (e) {
+    console.error('[HISTORY] Error leyendo historial:', e.message);
     return [];
   }
 }
 
 function saveHistory(list) {
-  fs.mkdirSync(path.dirname(HISTORY_PATH), { recursive: true });
-  fs.writeFileSync(HISTORY_PATH, JSON.stringify(list.slice(0, 100), null, 2));
+  try {
+    saveOfferHistory(list);
+  } catch (e) {
+    console.error('[HISTORY] Error guardando historial:', e.message);
+  }
 }
 
 /**
@@ -322,8 +333,7 @@ app.post('/api/history/:id/toggle-applied', (req, res) => {
 });
 
 app.delete('/api/history/:id', (req, res) => {
-  const history = loadHistory().filter((h) => h.id !== req.params.id);
-  saveHistory(history);
+  deleteOfferHistoryRecord(req.params.id);
   res.json({ ok: true });
 });
 
