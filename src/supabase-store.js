@@ -50,7 +50,14 @@ async function supabaseRequest(method, table, { query = '', body, prefer } = {})
   if (!res.ok) {
     throw new Error(`Supabase ${method} ${table}: HTTP ${res.status} ${await res.text()}`);
   }
-  return res.status === 204 ? null : res.json();
+  if (res.status === 204) return null;
+  const text = await res.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    return null;
+  }
 }
 
 async function init() {

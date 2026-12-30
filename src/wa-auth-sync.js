@@ -268,9 +268,15 @@ async function downloadBotConfig() {
       headers: headers(),
       cache: 'no-store'
     });
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const text = await res.text();
+    if (res.status === 400 || res.status === 404) {
+      // Supabase Storage devuelve 400/404 cuando el objeto todavía no existe.
+      if (!text || /not[_\s-]?found|"statusCode"\s*:\s*"?404/i.test(text)) return null;
+      throw new Error(`HTTP ${res.status} ${text.slice(0, 180)}`);
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${text.slice(0, 180)}`);
+    if (!text) return null;
+    const data = JSON.parse(text);
     return data && typeof data === 'object' ? data : null;
   } catch (err) {
     console.error('[WA-AUTH] Error leyendo configuración remota:', err.message);
