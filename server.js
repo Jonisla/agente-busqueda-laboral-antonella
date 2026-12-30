@@ -33,6 +33,15 @@ const {
   findDiscardedContact
 } = require('./src/offer-dedupe');
 
+// Evitar que una promesa rechazada sin catch (por ejemplo de Baileys o de una
+// descarga de flyer) tire el proceso y provoque un reinicio en Render.
+process.on('unhandledRejection', (reason) => {
+  console.error('[PROCESS] Unhandled rejection:', reason?.stack || reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[PROCESS] Uncaught exception:', err?.stack || err);
+});
+
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024 } });
 
@@ -274,6 +283,7 @@ app.get('/api/status', (req, res) => {
     commit: (process.env.RENDER_GIT_COMMIT || '').slice(0, 7),
     gmailUser: process.env.GMAIL_USER || '',
     profile,
+    memory: process.memoryUsage(),
     whatsapp: waAssistant.getState(),
     portalCategories: SEARCH_QUERIES
   });

@@ -17,6 +17,9 @@ const BUCKET = process.env.WA_AUTH_BUCKET || 'wa-auth';
 
 const DEBOUNCE_MS = 1500;
 const BATCH_SIZE = 6;
+// Archivo de configuración del bot dentro del mismo bucket (canales monitoreados,
+// grupo de reportes, flags). No se restaura como archivo de sesión de Baileys.
+const BOT_CONFIG_OBJECT = 'bot-config.json';
 
 // name -> ruta del archivo local (o null para borrar en remoto)
 const pending = new Map();
@@ -144,7 +147,7 @@ async function restoreAuthDir(dir) {
   if (!(await ensureBucket())) return 0;
 
   try {
-    const names = await listFiles();
+    const names = (await listFiles()).filter((name) => name !== BOT_CONFIG_OBJECT);
     if (!names.length) {
       console.log('[WA-AUTH] Todavía no hay sesión guardada en Supabase');
       return 0;
@@ -256,6 +259,47 @@ async function clearRemoteAuth() {
   }
 }
 
+/** Descarga la configuración persistente del bot desde Supabase Storage. */
+async function downloadBotConfig() {
+  if (!ENABLED) return null;
+  if (!(await ensureBucket())) return null;
+  try {
+    const res = await fetch(objectUrl(BOT_CONFIG_OBJECT), {
+      headers: headers(),
+      cache: 'no-store'
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    return data && typeof data === 'object' ? data : null;
+  } catch (err) {
+    console.error('[WA-AUTH] Error leyendo configuración remota:', err.message);
+    return null;
+  }
+}
+
+/** Guarda la configuración persistente del bot en Supabase Storage. */
+async function uploadBotConfig(data) {
+  if (!ENABLED) return false;
+  if (!(await ensureBucket())) return false;
+  try {
+    const res = await fetch(objectUrl(BOT_CONFIG_OBJECT), {
+      method: 'POST',
+      headers: headers({
+        'Content-Type': 'application/json',
+        'x-upsert': 'true',
+        'cache-control': 'no-cache'
+      }),
+      body: JSON.stringify(data || {})
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${await res.text()}`);
+    return true;
+  } catch (err) {
+    console.error('[WA-AUTH] Error guardando configuración remota:', err.message);
+    return false;
+  }
+}
+
 module.exports = {
   ENABLED,
   BUCKET,
@@ -263,5 +307,7 @@ module.exports = {
   trackFile,
   trackDelete,
   flushNow,
-  clearRemoteAuth
+  clearRemoteAuth,
+  downloadBotConfig,
+  uploadBotConfig
 };

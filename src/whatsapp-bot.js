@@ -11,6 +11,8 @@ const {
   Browsers,
   makeCacheableSignalKeyStore,
   normalizeMessageContent,
+  getBinaryNodeChild,
+  getBinaryNodeChildren,
   proto
 } = require('@whiskeysockets/baileys');
 
@@ -27,7 +29,9 @@ const {
   trackFile,
   trackDelete,
   flushNow,
-  clearRemoteAuth
+  clearRemoteAuth,
+  downloadBotConfig,
+  uploadBotConfig
 } = require('./wa-auth-sync');
 
 const { generateTailoredPDF } = require('./cv-generator');
@@ -165,6 +169,37 @@ const DEFAULT_BA_CHANNELS = [
   }
 ];
 
+// Canales extra que Antonella ya sigue en su WhatsApp (agregados antes de
+// persistir la config en Supabase). Se recuperan una sola vez si no hay config remota.
+const RECOVER_CHANNEL_IDS = [
+  '120363186767774428@newsletter',
+  '120363213670558963@newsletter',
+  '120363233517400208@newsletter',
+  '120363244804735294@newsletter',
+  '120363282535197910@newsletter',
+  '120363312119005560@newsletter',
+  '120363317478266117@newsletter',
+  '120363357112212866@newsletter',
+  '120363359816337935@newsletter',
+  '120363377339906065@newsletter',
+  '120363390929252617@newsletter',
+  '120363394399525143@newsletter',
+  '120363402966598113@newsletter',
+  '120363406795862923@newsletter',
+  '120363408296010768@newsletter',
+  '120363409052550273@newsletter',
+  '120363413360470390@newsletter',
+  '120363420186567686@newsletter',
+  '120363424383398151@newsletter',
+  '120363425611002875@newsletter',
+  '120363425919522224@newsletter',
+  '120363428953359425@newsletter',
+  '120363429284112734@newsletter',
+  '120363430929675402@newsletter'
+];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 class WhatsAppJobAssistant {
   constructor({ onOfferDetected }) {
     this.onOfferDetected = onOfferDetected;
@@ -181,6 +216,15 @@ class WhatsAppJobAssistant {
     this.reconnectTimer = null;
     this.starting = null;
     this.watchdogTimer = null;
+    this.channelLiveTimer = null;
+    this.channelPollTimer = null;
+    this.channelPollInFlight = false;
+    this.channelSyncBusy = false;
+    this.channelMsgSeen = new Set();
+    this.incomingQueue = Promise.resolve();
+    this.resolveQueue = Promise.resolve();
+    this.resolveAttempts = new Map();
+    this.saveConfigTimer = null;
     this.forceReconnecting = false;
     // Diagnóstico en vivo: se expone en /api/status (whatsapp.diag) para saber
     // si el socket está sano aunque el panel diga "conectado".
@@ -200,56 +244,182 @@ class WhatsAppJobAssistant {
       lastPingAt: null,
       lastPingOk: null,
       lastConnectionUpdate: null,
+      channelSync: {
+        lastRunAt: null,
+        followed: 0,
+        liveUpdates: 0,
+        lastPollAt: null,
+        polledMessages: 0,
+        processedPosts: 0,
+        errors: []
+      },
+      remoteConfigLoaded: false,
+      remoteConfigAt: null,
       recent: []
     };
     this.loadConfig();
   }
 
   loadConfig() {
+    const defaults = () => {
+      this.savedMonitoredIds = new Set(['120363415618148219@g.us']);
+      this.autoMonitorKeywords = true;
+      this.autoApplyEnabled = true;
+      this.notifyNumber = '120363415618148219@g.us';
+    };
     try {
       if (fs.existsSync(this.configPath)) {
         const raw = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
         if (Array.isArray(raw.monitoredIds)) {
           this.savedMonitoredIds = new Set(raw.monitoredIds);
         } else {
-          this.savedMonitoredIds = new Set();
+          this.savedMonitoredIds = new Set(['120363415618148219@g.us']);
         }
         this.autoMonitorKeywords = raw.autoMonitorKeywords !== false;
         this.autoApplyEnabled = raw.autoApplyEnabled !== false;
         this.notifyNumber = raw.notifyNumber || '120363415618148219@g.us';
+        if (Array.isArray(raw.channels)) {
+          for (const ch of raw.channels) {
+            if (!ch || !ch.id || ch.type !== 'channel') continue;
+            const prev = this.monitoredChats.get(ch.id) || {};
+            this.monitoredChats.set(ch.id, {
+              ...prev,
+              id: ch.id,
+              name: ch.name || prev.name || `Canal (${ch.id.slice(0, 10)})`,
+              type: 'channel',
+              url: ch.url || prev.url || '',
+              enabled: ch.enabled !== false
+            });
+          }
+        }
       } else {
-        this.savedMonitoredIds = new Set(['120363415618148219@g.us']);
-        this.autoMonitorKeywords = true;
-        this.autoApplyEnabled = true;
-        this.notifyNumber = '120363415618148219@g.us';
+        defaults();
       }
     } catch (e) {
-      this.savedMonitoredIds = new Set(['120363415618148219@g.us']);
-      this.autoMonitorKeywords = true;
-      this.autoApplyEnabled = true;
-      this.notifyNumber = '120363415618148219@g.us';
+      defaults();
     }
   }
 
+  buildConfigPayload() {
+    return {
+      monitoredIds: Array.from(this.savedMonitoredIds),
+      channels: Array.from(this.monitoredChats.values())
+        .filter((c) => c.type === 'channel')
+        .map((c) => ({
+          id: c.id,
+          name: c.name,
+          url: c.url || '',
+          enabled: c.enabled !== false
+        })),
+      autoMonitorKeywords: this.autoMonitorKeywords,
+      autoApplyEnabled: this.autoApplyEnabled,
+      notifyNumber: this.notifyNumber
+    };
+  }
+
   saveConfig() {
+    const payload = this.buildConfigPayload();
     try {
       fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
-      fs.writeFileSync(
-        this.configPath,
-        JSON.stringify(
-          {
-            monitoredIds: Array.from(this.savedMonitoredIds),
-            autoMonitorKeywords: this.autoMonitorKeywords,
-            autoApplyEnabled: this.autoApplyEnabled,
-            notifyNumber: this.notifyNumber
-          },
-          null,
-          2
-        )
-      );
+      fs.writeFileSync(this.configPath, JSON.stringify(payload, null, 2));
     } catch (e) {
       console.error('Error guardando config WA:', e.message);
     }
+
+    // Subir a Supabase Storage con un pequeño debounce para que sobreviva
+    // deploys y reinicios de Render (el disco local es efímero).
+    if (this.saveConfigTimer) clearTimeout(this.saveConfigTimer);
+    this.saveConfigTimer = setTimeout(() => {
+      this.saveConfigTimer = null;
+      uploadBotConfig(this.buildConfigPayload()).catch(() => {});
+    }, 1500);
+    if (this.saveConfigTimer.unref) this.saveConfigTimer.unref();
+  }
+
+  /** Restaura la configuración guardada en Supabase Storage (canales, grupo, flags). */
+  async restoreConfigFromRemote() {
+    const remote = await downloadBotConfig();
+    if (!remote || typeof remote !== 'object') return false;
+
+    if (Array.isArray(remote.monitoredIds)) {
+      this.savedMonitoredIds = new Set(remote.monitoredIds);
+    }
+    if (typeof remote.autoMonitorKeywords === 'boolean') this.autoMonitorKeywords = remote.autoMonitorKeywords;
+    if (typeof remote.autoApplyEnabled === 'boolean') this.autoApplyEnabled = remote.autoApplyEnabled;
+    if (typeof remote.notifyNumber === 'string') this.notifyNumber = remote.notifyNumber;
+
+    if (Array.isArray(remote.channels)) {
+      for (const ch of remote.channels) {
+        if (!ch || !ch.id || !String(ch.id).endsWith('@newsletter')) continue;
+        const prev = this.monitoredChats.get(ch.id) || {};
+        this.monitoredChats.set(ch.id, {
+          ...prev,
+          id: ch.id,
+          name: ch.name || prev.name || `Canal (${ch.id.slice(0, 10)})`,
+          type: 'channel',
+          url: ch.url || prev.url || '',
+          enabled: ch.enabled !== false
+        });
+      }
+    }
+
+    this.diag.remoteConfigLoaded = true;
+    this.diag.remoteConfigAt = new Date().toISOString();
+    console.log(
+      `[WA] Config restaurada desde Supabase: ${this.savedMonitoredIds.size} chats habilitados, ` +
+        `${Array.from(this.monitoredChats.values()).filter((c) => c.type === 'channel').length} canales guardados`
+    );
+    return true;
+  }
+
+  /** Obtiene nombre/URL reales de un canal seguido usando su JID. */
+  async resolveChannelMetadata(jid) {
+    if (!this.sock || typeof this.sock.newsletterMetadata !== 'function') return null;
+    try {
+      const meta = await this.sock.newsletterMetadata('jid', jid);
+      const name = meta?.thread_metadata?.name?.text || meta?.name || '';
+      const invite = meta?.thread_metadata?.invite || meta?.invite || '';
+      const url = typeof invite === 'string' && invite ? `https://whatsapp.com/channel/${invite}` : '';
+      return { id: meta?.id || jid, name, url };
+    } catch (e) {
+      console.warn(`[WA] No se pudo obtener metadata del canal ${jid}: ${e.message}`);
+      return null;
+    }
+  }
+
+  /** Resuelve en segundo plano nombre/URL de un canal nuevo, sin frenar los mensajes. */
+  resolveChannelLater(jid) {
+    if (this.channelSyncBusy) return;
+    const last = this.resolveAttempts.get(jid) || 0;
+    if (Date.now() - last < 10 * 60 * 1000) return;
+    this.resolveAttempts.set(jid, Date.now());
+    this.resolveQueue = this.resolveQueue
+      .then(async () => {
+        if (!this.sock || this.status !== 'connected') return;
+        const chat = this.monitoredChats.get(jid);
+        if (!chat) return;
+        const meta = await this.resolveChannelMetadata(jid);
+        if (meta && meta.name) {
+          chat.name = `📢 ${meta.name}`;
+          if (meta.url) chat.url = meta.url;
+        }
+        chat.enabled = true;
+        this.savedMonitoredIds.add(jid);
+        this.monitoredChats.set(jid, chat);
+        this.saveConfig();
+        await sleep(1200);
+      })
+      .catch((e) => console.warn('[WA] Error resolviendo canal:', e.message));
+  }
+
+  /**
+   * Serializa el procesamiento de mensajes (en vivo + polling de canales) para
+   * evitar picos de memoria por descargas/IA en paralelo que reinician Render.
+   */
+  enqueueIncoming(task) {
+    const run = this.incomingQueue.then(task, task);
+    this.incomingQueue = run.catch(() => {});
+    return run;
   }
 
   getState() {
@@ -388,6 +558,25 @@ class WhatsAppJobAssistant {
     this.status = 'connecting';
     fs.mkdirSync(this.authDir, { recursive: true });
 
+    // Restaurar primero la configuración persistente (canales agregados, grupo, flags)
+    const hadRemoteConfig = await this.restoreConfigFromRemote();
+    if (!hadRemoteConfig && RECOVER_CHANNEL_IDS.length) {
+      for (const jid of RECOVER_CHANNEL_IDS) {
+        if (!this.monitoredChats.has(jid)) {
+          this.monitoredChats.set(jid, {
+            id: jid,
+            name: `Canal (${jid.slice(0, 10)})`,
+            type: 'channel',
+            url: '',
+            enabled: true
+          });
+        }
+        this.savedMonitoredIds.add(jid);
+      }
+      console.log(`[WA] Recuperando ${RECOVER_CHANNEL_IDS.length} canal(es) extra de WhatsApp`);
+      this.saveConfig();
+    }
+
     // Restaurar la sesión guardada en Supabase ANTES de leer credenciales locales
     try {
       await restoreAuthDir(this.authDir);
@@ -419,8 +608,12 @@ class WhatsAppJobAssistant {
 
     const originalSaveCreds = saveCreds;
     const persistCreds = async () => {
-      await originalSaveCreds();
-      trackFile(this.authDir, 'creds.json');
+      try {
+        await originalSaveCreds();
+        trackFile(this.authDir, 'creds.json');
+      } catch (e) {
+        console.error('[WA-AUTH] Error guardando credenciales:', e.message);
+      }
     };
     const baileysLogger = pino({ level: 'error' });
     let version = [2, 3000, 1023223821];
@@ -446,6 +639,7 @@ class WhatsAppJobAssistant {
     this.sock.ev.on('creds.update', persistCreds);
 
     this.sock.ev.on('connection.update', async (update) => {
+      try {
       const { connection, lastDisconnect, qr } = update;
       this.diag.lastConnectionUpdate = {
         at: new Date().toISOString(),
@@ -472,7 +666,9 @@ class WhatsAppJobAssistant {
         // Asegurar que la sesión quede guardada en Supabase cuanto antes
         flushNow().catch(() => {});
         await this.refreshGroups();
-        this.subscribeDefaultChannels();
+        this.subscribeDefaultChannels().catch((e) =>
+          console.error('[WA] Error sincronizando canales:', e.message)
+        );
       }
 
       if (connection === 'close') {
@@ -501,19 +697,27 @@ class WhatsAppJobAssistant {
           }, 4000);
         }
       }
+      } catch (e) {
+        console.error('[WA] Error en connection.update:', e.message);
+      }
     });
 
-    this.sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    this.sock.ev.on('messages.upsert', ({ messages, type }) => {
       if (type !== 'notify' && type !== 'append') return;
 
-      for (const msg of messages) {
-        try {
-          this.recordUpsert(msg, type);
-          await this.handleIncomingMessage(msg);
-        } catch (err) {
-          console.error('Error procesando mensaje WA:', err.message);
+      this.enqueueIncoming(async () => {
+        for (const msg of messages) {
+          try {
+            if (msg.key?.remoteJid?.endsWith('@newsletter') && msg.key?.id) {
+              this.markChannelMsgSeen(msg.key.id);
+            }
+            this.recordUpsert(msg, type);
+            await this.handleIncomingMessage(msg);
+          } catch (err) {
+            console.error('Error procesando mensaje WA:', err.message);
+          }
         }
-      }
+      }).catch((err) => console.error('Error en cola de mensajes WA:', err.message));
     });
 
     return this.getState();
@@ -564,13 +768,264 @@ class WhatsAppJobAssistant {
    */
   async subscribeDefaultChannels() {
     if (!this.sock || this.status !== 'connected') return;
+    this.channelSyncBusy = true;
+
+    const prev = this.diag.channelSync || {};
+    const sync = {
+      ...prev,
+      lastRunAt: new Date().toISOString(),
+      followed: 0,
+      liveUpdates: 0,
+      errors: []
+    };
+
+    const listChannels = () =>
+      Array.from(this.monitoredChats.values()).filter(
+        (c) => c.type === 'channel' && String(c.id || '').endsWith('@newsletter')
+      );
+    const counted = new Set();
+
+    // 1) Canales default: si ya estaban guardados, no volver a hacer follow
+    //    (evita rate-overlimit de WhatsApp al reiniciar).
     for (const ch of DEFAULT_BA_CHANNELS) {
+      const existing = listChannels().find(
+        (c) => c.url && c.url.includes(`/channel/${ch.code}`)
+      );
+      if (existing) {
+        existing.enabled = true;
+        this.savedMonitoredIds.add(existing.id);
+        counted.add(existing.id);
+        sync.followed += 1;
+        continue;
+      }
       try {
-        await this.followChannelByCodeOrUrl(ch.code, ch.name);
+        const res = await this.followChannelByCodeOrUrl(ch.code, ch.name);
+        if (res?.id) {
+          counted.add(res.id);
+          sync.followed += 1;
+          if (res.liveUpdate) sync.liveUpdates += 1;
+          if (res.error) sync.errors.push(`${res.name}: ${res.error}`);
+        }
       } catch (e) {
+        sync.errors.push(`${ch.name}: ${e.message}`);
         console.warn(`No se pudo vincular canal ${ch.name}:`, e.message);
       }
+      await sleep(4000);
     }
+
+    // 2) Canales agregados manualmente (persistidos o recuperados): resolver
+    //    nombre/URL reales y habilitarlos sin volver a seguir los ya conocidos.
+    const pendingJids = listChannels().map((c) => c.id);
+    for (const jid of pendingJids) {
+      if (counted.has(jid)) continue;
+      const chat = this.monitoredChats.get(jid);
+      if (!chat) continue;
+      if (chat.url && !/^Canal \(/.test(chat.name)) {
+        chat.enabled = true;
+        this.savedMonitoredIds.add(jid);
+        counted.add(jid);
+        sync.followed += 1;
+        continue;
+      }
+      const meta = await this.resolveChannelMetadata(jid);
+      if (meta && meta.name) chat.name = `📢 ${meta.name}`;
+      if (meta && meta.url) chat.url = meta.url;
+      chat.enabled = true;
+      this.savedMonitoredIds.add(jid);
+      this.monitoredChats.set(jid, chat);
+      counted.add(jid);
+      sync.followed += 1;
+      await sleep(1200);
+    }
+
+    this.channelSyncBusy = false;
+    if (counted.size) this.saveConfig();
+
+    sync.errors = sync.errors.slice(0, 10);
+    this.diag.channelSync = sync;
+    console.log(
+      `[WA] Canales sincronizados: ${sync.followed} seguidos, ${sync.liveUpdates} con updates en vivo` +
+        (sync.errors.length ? ` · errores: ${sync.errors.slice(0, 3).join(' | ')}` : '')
+    );
+
+    // WhatsApp entrega los mensajes de canales en vivo por ventanas cortas:
+    // renovamos la suscripción cada 4 minutos para no perder publicaciones.
+    if (this.channelLiveTimer) clearInterval(this.channelLiveTimer);
+    this.channelLiveTimer = setInterval(() => {
+      this.refreshChannelLiveUpdates().catch((e) => console.warn('[WA] Error refrescando canales:', e.message));
+    }, 4 * 60 * 1000);
+    if (this.channelLiveTimer.unref) this.channelLiveTimer.unref();
+
+    // Además, sondeamos las publicaciones recientes de cada canal por si WhatsApp
+    // no empuja la notificación en vivo a este dispositivo vinculado.
+    if (this.channelPollTimer) clearInterval(this.channelPollTimer);
+    this.channelPollTimer = setInterval(() => {
+      this.pollChannelMessages().catch((e) => console.warn('[WA] Error leyendo canales:', e.message));
+    }, 2 * 60 * 1000);
+    if (this.channelPollTimer.unref) this.channelPollTimer.unref();
+
+    this.pollChannelMessages({ initial: true }).catch((e) =>
+      console.warn('[WA] Error en primera lectura de canales:', e.message)
+    );
+  }
+
+  markChannelMsgSeen(id) {
+    if (!id) return;
+    this.channelMsgSeen.add(id);
+    if (this.channelMsgSeen.size > 3000) {
+      const first = this.channelMsgSeen.values().next().value;
+      this.channelMsgSeen.delete(first);
+    }
+  }
+
+  /**
+   * Pide a WhatsApp las últimas publicaciones de un canal (consulta que usa
+   * WhatsApp Web). Devuelve objetos compatibles con handleIncomingMessage.
+   */
+  async fetchChannelMessages(jid, count = 5) {
+    if (!this.sock || typeof this.sock.query !== 'function') return [];
+    const id = 'nf_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    const result = await this.sock.query({
+      tag: 'iq',
+      attrs: { id, type: 'get', to: '@s.whatsapp.net', xmlns: 'newsletter' },
+      content: [{ tag: 'messages', attrs: { type: 'jid', jid, count: String(count) } }]
+    });
+    const messagesNode = getBinaryNodeChild(result, 'messages');
+    if (!messagesNode) return [];
+    const nodes = getBinaryNodeChildren(messagesNode, 'message');
+    const out = [];
+    for (const node of nodes) {
+      const plaintext = getBinaryNodeChild(node, 'plaintext');
+      const content = plaintext?.content;
+      if (!content) continue;
+      try {
+        const buf = Buffer.isBuffer(content) ? content : Buffer.from(content);
+        const message = proto.Message.decode(buf);
+        const ts = parseInt(node.attrs?.t || '0', 10) || 0;
+        out.push({
+          key: { remoteJid: jid, fromMe: false, id: node.attrs?.id || `ch_${ts}` },
+          message,
+          messageTimestamp: ts
+        });
+      } catch (e) {}
+    }
+    return out;
+  }
+
+  /** Lee publicaciones nuevas de los canales y las procesa como si llegaran en vivo. */
+  async pollChannelMessages({ initial = false } = {}) {
+    if (!this.sock || this.status !== 'connected' || this.channelPollInFlight) return;
+    this.channelPollInFlight = true;
+    try {
+      const windowMs = initial ? 3 * 60 * 60 * 1000 : 20 * 60 * 1000;
+      let polled = 0;
+      let processed = 0;
+      let budget = initial ? 4 : 5;
+      const errors = [];
+
+      for (const [jid, chat] of this.monitoredChats.entries()) {
+        if (chat.type !== 'channel' || !jid.endsWith('@newsletter')) continue;
+        if (chat.enabled === false) continue;
+        try {
+          const msgs = await this.fetchChannelMessages(jid, initial ? 5 : 8);
+          polled += msgs.length;
+          msgs.sort((a, b) => (a.messageTimestamp || 0) - (b.messageTimestamp || 0));
+          for (const m of msgs) {
+            const msgId = m.key?.id;
+            if (!msgId || this.channelMsgSeen.has(msgId)) continue;
+            const tsMs = Number(m.messageTimestamp || 0) * 1000;
+            if (!tsMs || Date.now() - tsMs > windowMs) {
+              this.markChannelMsgSeen(msgId);
+              continue;
+            }
+            if (budget <= 0) break;
+            this.markChannelMsgSeen(msgId);
+            budget -= 1;
+            try {
+              await this.enqueueIncoming(async () => {
+                this.recordUpsert(m, 'append');
+                await this.handleIncomingMessage(m);
+              });
+              processed += 1;
+            } catch (e) {
+              errors.push(`${chat.name}: ${e.message}`);
+            }
+          }
+        } catch (e) {
+          errors.push(`${chat.name}: ${e.message}`);
+        }
+      }
+
+      this.diag.channelSync = {
+        ...(this.diag.channelSync || {}),
+        lastPollAt: new Date().toISOString(),
+        polledMessages: polled,
+        processedPosts: ((this.diag.channelSync || {}).processedPosts || 0) + processed,
+        pollErrors: errors.slice(0, 5)
+      };
+      if (processed) console.log(`[WA] Canales: ${processed} publicación(es) nueva(s) procesada(s) de ${polled} leídas`);
+    } finally {
+      this.channelPollInFlight = false;
+    }
+  }
+
+  /** Renueva las suscripciones "live updates" de los canales monitoreados. */
+  async refreshChannelLiveUpdates() {
+    if (!this.sock || this.status !== 'connected') return;
+    const sync = this.diag.channelSync || {};
+    let live = 0;
+    const errors = [];
+    for (const [jid, chat] of this.monitoredChats.entries()) {
+      if (chat.type !== 'channel' || !jid.endsWith('@newsletter')) continue;
+      if (chat.enabled === false) continue;
+      try {
+        if (typeof this.sock.subscribeNewsletterUpdates === 'function') {
+          let res = null;
+          try {
+            res = await this.sock.subscribeNewsletterUpdates(jid);
+          } catch (e) {
+            // Si ya no estamos suscriptos al canal, lo volvemos a seguir y reintentamos
+            try {
+              await this.rawMexFollow(jid);
+            } catch (e2) {}
+            res = await this.sock.subscribeNewsletterUpdates(jid);
+          }
+          if (res) live += 1;
+        }
+      } catch (e) {
+        errors.push(`${chat.name}: ${e.message}`);
+      }
+      await sleep(400);
+    }
+    this.diag.channelSync = {
+      ...sync,
+      lastRunAt: new Date().toISOString(),
+      liveUpdates: live,
+      errors: errors.slice(0, 5)
+    };
+  }
+
+  /**
+   * Llama directo a la query MEX de follow y devuelve el texto crudo de la respuesta.
+   * (Baileys 6.x busca la respuesta en xwa2_newsletter_follow, pero WhatsApp ahora
+   * responde en xwa2_newsletter_join_v2: por eso hacemos la consulta nosotros.)
+   */
+  async rawMexFollow(jid) {
+    const id = 'mex_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    const result = await this.sock.query({
+      tag: 'iq',
+      attrs: { id, type: 'get', to: '@s.whatsapp.net', xmlns: 'w:mex' },
+      content: [
+        {
+          tag: 'query',
+          attrs: { query_id: '7871414976211147' },
+          content: Buffer.from(JSON.stringify({ variables: { newsletter_id: jid } }), 'utf-8')
+        }
+      ]
+    });
+    const child = getBinaryNodeChild(result, 'result');
+    if (child?.content) return child.content.toString('utf-8');
+    return '';
   }
 
   async followChannelByCodeOrUrl(inputUrlOrCode, fallbackName = 'Canal Empleos BA') {
@@ -592,10 +1047,31 @@ class WhatsAppJobAssistant {
     }
 
     if (jid) {
-      if (typeof this.sock.newsletterFollow === 'function') {
+      let followError = null;
+      let liveUpdate = false;
+      try {
+        const rawFollow = await this.rawMexFollow(jid);
+        const parsed = rawFollow ? JSON.parse(rawFollow) : null;
+        const joined = parsed?.data?.xwa2_newsletter_join_v2 || parsed?.data?.xwa2_newsletter_follow;
+        const state = joined?.state?.type || joined?.state || '';
+        if (parsed?.errors?.length) {
+          followError = parsed.errors.map((e) => e.message || 'error').join(', ');
+        } else if (state && String(state).toUpperCase() !== 'ACTIVE') {
+          followError = `estado ${state}`;
+        } else if (!joined) {
+          followError = 'respuesta de follow vacía';
+        }
+      } catch (e) {
+        followError = e.message;
+      }
+
+      if (typeof this.sock.subscribeNewsletterUpdates === 'function') {
         try {
-          await this.sock.newsletterFollow(jid);
-        } catch (e) {}
+          const res = await this.sock.subscribeNewsletterUpdates(jid);
+          liveUpdate = Boolean(res);
+        } catch (e) {
+          if (!followError) followError = `live updates: ${e.message}`;
+        }
       }
       this.savedMonitoredIds.add(jid);
       this.monitoredChats.set(jid, {
@@ -606,8 +1082,12 @@ class WhatsAppJobAssistant {
         enabled: true
       });
       this.saveConfig();
-      console.log(`✅ Canal de WhatsApp activo: ${name} (${jid})`);
-      return { id: jid, name, code };
+      if (followError) {
+        console.warn(`⚠️ Canal ${name} (${jid}): ${followError}`);
+      } else {
+        console.log(`✅ Canal de WhatsApp activo: ${name} (${jid})${liveUpdate ? ' [live]' : ''}`);
+      }
+      return { id: jid, name, code, liveUpdate, error: followError };
     }
     return null;
   }
@@ -795,15 +1275,35 @@ class WhatsAppJobAssistant {
 
     const hasImage = Boolean(content.imageMessage);
 
-    // Registrar el canal o grupo si aparece en el tráfico
-    if (remoteJid.endsWith('@newsletter') || remoteJid.endsWith('@g.us')) {
+    // Registrar el canal o grupo si aparece en el tráfico.
+    // Si es un canal de WhatsApp seguido por la cuenta, habilitarlo y resolver
+    // su nombre/URL automáticamente (hay canales extra además de los default).
+    const isNewsletter = remoteJid.endsWith('@newsletter');
+    if (isNewsletter || remoteJid.endsWith('@g.us')) {
       if (!this.monitoredChats.has(remoteJid)) {
         this.monitoredChats.set(remoteJid, {
           id: remoteJid,
-          name: msg.pushName || (remoteJid.endsWith('@newsletter') ? `Canal (${remoteJid.slice(0, 10)})` : remoteJid),
-          type: remoteJid.endsWith('@newsletter') ? 'channel' : 'group',
-          enabled: this.savedMonitoredIds.has(remoteJid)
+          name: msg.pushName || (isNewsletter ? `Canal (${remoteJid.slice(0, 10)})` : remoteJid),
+          type: isNewsletter ? 'channel' : 'group',
+          ...(isNewsletter ? { url: '' } : {}),
+          enabled: isNewsletter ? true : this.savedMonitoredIds.has(remoteJid)
         });
+        if (isNewsletter) {
+          this.savedMonitoredIds.add(remoteJid);
+          this.saveConfig();
+          this.resolveChannelLater(remoteJid);
+        }
+      } else if (isNewsletter) {
+        const existing = this.monitoredChats.get(remoteJid);
+        if (existing && (!existing.enabled || !existing.url || /^Canal \(/.test(existing.name || ''))) {
+          existing.enabled = true;
+          existing.type = 'channel';
+          if (!existing.url) existing.url = '';
+          this.savedMonitoredIds.add(remoteJid);
+          this.monitoredChats.set(remoteJid, existing);
+          this.saveConfig();
+          this.resolveChannelLater(remoteJid);
+        }
       }
     }
 
@@ -913,6 +1413,27 @@ class WhatsAppJobAssistant {
         imageMimeType = msg.message.imageMessage.mimetype || 'image/jpeg';
       } catch (e) {
         console.error('No se pudo descargar imagen del flyer WA:', e.message);
+      }
+
+      // Algunos flyers de canales vienen sin mediaKey (no encriptados): los bajamos directo de la URL.
+      if (!imageBuffer && msg.message?.imageMessage?.url) {
+        try {
+          const imgRes = await fetch(msg.message.imageMessage.url);
+          if (imgRes.ok) {
+            const buf = Buffer.from(await imgRes.arrayBuffer());
+            const isJpeg = buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8;
+            const isPng = buf.length > 4 && buf[0] === 0x89 && buf[1] === 0x50;
+            const isWebp = buf.length > 12 && buf.toString('ascii', 8, 12) === 'WEBP';
+            if (isJpeg || isPng || isWebp) {
+              imageBuffer = buf;
+              imageMimeType =
+                msg.message.imageMessage?.mimetype ||
+                (isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg');
+            }
+          }
+        } catch (e2) {
+          console.error('No se pudo descargar flyer directo:', e2.message);
+        }
       }
     }
 
