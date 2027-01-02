@@ -45,7 +45,9 @@ async function supabaseRequest(method, table, { query = '', body, prefer } = {})
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}${query}`, {
     method,
     headers,
-    body: body ? JSON.stringify(body) : undefined
+    body: body ? JSON.stringify(body) : undefined,
+    signal:
+      typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined
   });
   if (!res.ok) {
     throw new Error(`Supabase ${method} ${table}: HTTP ${res.status} ${await res.text()}`);

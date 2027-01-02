@@ -158,6 +158,21 @@ async function processNewOffer({ text = '', imageBuffer = null, imageMimeType = 
     profile
   });
 
+  // No es una oferta laboral (curso, capacitación, evento, promo o flyer ilegible):
+  // descartar sin generar CV, sin guardar en el historial y sin notificar al grupo.
+  if (!analysis || analysis.isJobOffer === false) {
+    const reason = analysis?.matchReason || 'el análisis no detectó una oferta laboral';
+    console.log(
+      `[ANALISIS] Descartado sin notificar (${reason}): ${String(text || '')
+        .slice(0, 80)
+        .replace(/\s+/g, ' ')}`
+    );
+    if (textKey) seen.add(fingerprintSeenKey('fp:text', textKey));
+    if (imageKey) seen.add(fingerprintSeenKey('fp:image', imageKey));
+    saveSeenPortalIds(seen);
+    return null;
+  }
+
   const jobDetails = analysis?.jobDetails || {};
   const contactKey = contactFingerprint(jobDetails);
   const discardKey = discardContactKey(jobDetails);
@@ -648,15 +663,19 @@ async function runAutomaticRadarCycle() {
 // Ejecutar radar automático cada 5 minutos
 setInterval(runAutomaticRadarCycle, 5 * 60 * 1000);
 
-// Mantener despierto el servidor en Render (ping cada 5 minutos)
+// Mantener despierto el servidor mientras está corriendo (ping interno cada 4 minutos).
+// OJO: un ping interno no puede despertar el servicio si Render ya lo durmió;
+// para eso está el ping externo de .github/workflows/keepalive.yml (o UptimeRobot).
 setInterval(async () => {
   const externalUrl = process.env.RENDER_EXTERNAL_URL || 'https://agente-busqueda-laboral-antonella.onrender.com';
   if (externalUrl) {
     try {
-      await fetch(`${externalUrl}/api/status`);
+      await fetch(`${externalUrl}/api/status`, {
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined
+      });
     } catch (e) {}
   }
-}, 5 * 60 * 1000);
+}, 4 * 60 * 1000);
 
 // Latido automático en el grupo para saber que el bot sigue vivo (12 h por defecto)
 const HEARTBEAT_HOURS = Number(process.env.HEARTBEAT_HOURS || 12);

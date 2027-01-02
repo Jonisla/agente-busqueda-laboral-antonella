@@ -200,6 +200,17 @@ const RECOVER_CHANNEL_IDS = [
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function withTimeout(promise, ms, fallback = null) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+      if (timer.unref) timer.unref();
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
 class WhatsAppJobAssistant {
   constructor({ onOfferDetected }) {
     this.onOfferDetected = onOfferDetected;
@@ -226,6 +237,8 @@ class WhatsAppJobAssistant {
     this.resolveAttempts = new Map();
     this.saveConfigTimer = null;
     this.forceReconnecting = false;
+    this._connectStartedAt = null;
+    this._connectGeneration = 0;
     // Diagnóstico en vivo: se expone en /api/status (whatsapp.diag) para saber
     // si el socket está sano aunque el panel diga "conectado".
     this.diag = {
@@ -546,20 +559,31 @@ class WhatsAppJobAssistant {
       return this.getState();
     }
 
-    this.starting = this._start();
+    const run = this._start();
+    this.starting = run;
     try {
-      return await this.starting;
+      return await run;
+    } catch (err) {
+      // Si falló el arranque, no quedar colgado en "connecting" para siempre.
+      if (this.status === 'connecting') {
+        this.status = 'disconnected';
+        this._connectStartedAt = null;
+      }
+      throw err;
     } finally {
-      this.starting = null;
+      if (this.starting === run) this.starting = null;
     }
   }
 
   async _start() {
+    const generation = (this._connectGeneration = (this._connectGeneration || 0) + 1);
     this.status = 'connecting';
+    this._connectStartedAt = Date.now();
     fs.mkdirSync(this.authDir, { recursive: true });
 
     // Restaurar primero la configuración persistente (canales agregados, grupo, flags)
     const hadRemoteConfig = await this.restoreConfigFromRemote();
+    if (generation !== this._connectGeneration) return this.getState();
     if (!hadRemoteConfig && RECOVER_CHANNEL_IDS.length) {
       for (const jid of RECOVER_CHANNEL_IDS) {
         if (!this.monitoredChats.has(jid)) {
@@ -583,6 +607,7 @@ class WhatsAppJobAssistant {
     } catch (e) {
       console.error('[WA-AUTH] No se pudo restaurar la sesión:', e.message);
     }
+    if (generation !== this._connectGeneration) return this.getState();
 
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
 
@@ -618,9 +643,10 @@ class WhatsAppJobAssistant {
     const baileysLogger = pino({ level: 'error' });
     let version = [2, 3000, 1023223821];
     try {
-      const latest = await fetchLatestBaileysVersion();
+      const latest = await withTimeout(fetchLatestBaileysVersion(), 10000, null);
       if (latest?.version) version = latest.version;
     } catch (e) {}
+    if (generation !== this._connectGeneration) return this.getState();
 
     this.sock = makeWASocket({
       version,
@@ -655,6 +681,7 @@ class WhatsAppJobAssistant {
 
       if (connection === 'open') {
         this.status = 'connected';
+        this._connectStartedAt = null;
         this.qrDataUrl = null;
         this.diag.connectedAt = new Date().toISOString();
         this.diag.lastEventAt = Date.now();
@@ -675,6 +702,7 @@ class WhatsAppJobAssistant {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
         this.status = 'disconnected';
+        this._connectStartedAt = null;
         this.qrDataUrl = null;
         this.connectedUser = null;
         console.warn(
@@ -1188,6 +1216,30 @@ class WhatsAppJobAssistant {
   }
 
   async runWatchdog(silenceMs) {
+    if (this.forceReconnecting) return;
+
+    // Conexión colgada en "connecting" (no llegó ni QR ni open/close).
+    if (this.status === 'connecting') {
+      const since = this._connectStartedAt || 0;
+      if (since && Date.now() - since > 4 * 60 * 1000) {
+        await this.forceReconnect('conexión colgada en estado connecting');
+      }
+      return;
+    }
+
+    // Quedó "disconnected" sin una reconexión programada.
+    if (this.status === 'disconnected') {
+      if (!this.reconnectTimer && !this.starting) {
+        console.warn('[WA] Watchdog: estado disconnected sin reconexión programada, reintentando');
+        try {
+          await this.start();
+        } catch (e) {
+          console.error('[WA] Watchdog no pudo reconectar:', e.message);
+        }
+      }
+      return;
+    }
+
     if (this.status !== 'connected' || !this.sock) return;
 
     const ok = await this.pingServer();
@@ -1220,6 +1272,10 @@ class WhatsAppJobAssistant {
     }
 
     const old = this.sock;
+    // Invalidar cualquier _start en curso para que no cree un socket duplicado.
+    this._connectGeneration = (this._connectGeneration || 0) + 1;
+    this.starting = null;
+    this._connectStartedAt = null;
     this.sock = null;
     this.status = 'disconnected';
     this.qrDataUrl = null;

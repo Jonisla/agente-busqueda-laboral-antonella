@@ -40,6 +40,48 @@ function normalizeArgentinePhone(raw) {
   return digits.length >= 10 ? digits : '';
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Modelos de Gemini en orden de preferencia (el primero es el principal).
+function getGeminiModels() {
+  const models = [];
+  if (process.env.GEMINI_MODEL) models.push(process.env.GEMINI_MODEL);
+  const multi =
+    process.env.GEMINI_MODELS ||
+    'gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite';
+  for (const name of multi.split(',')) {
+    const clean = name.trim();
+    if (clean && !models.includes(clean)) models.push(clean);
+  }
+  return models;
+}
+
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 30000);
+const GEMINI_MAX_ATTEMPTS = Math.max(1, Number(process.env.GEMINI_MAX_ATTEMPTS || 2));
+
+function unanalyzableOffer(reason, geminiError = '') {
+  return {
+    isJobOffer: false,
+    matchScore: 0,
+    matchReason: reason,
+    jobDetails: {
+      title: '',
+      company: '',
+      location: '',
+      zoneValid: false,
+      schedule: '',
+      contactEmail: '',
+      emailSubject: '',
+      contactPhone: '',
+      applyUrl: ''
+    },
+    tailoredCV: null,
+    applicationMessages: null,
+    usedEngine: 'sin-analisis',
+    geminiError
+  };
+}
+
 /**
  * Motor heurístico local de respaldo (cuando no hay GEMINI_API_KEY o se analiza texto rápido)
  */
@@ -67,6 +109,59 @@ function analyzeWithLocalEngine(rawText, profile) {
     ? subjectMatch[1].replace(/\s+(?:o por|por whatsapp|al whatsapp|enviando).*$/i, '').trim()
     : '';
 
+  // --- Filtro anti-avisos no laborales (cursos, capacitaciones, eventos, promos) ---
+  // Cuando Gemini no está disponible se usa este motor local; sin este filtro
+  // clasificaba cualquier flyer (ej: cursos municipales) como oferta laboral.
+  const promoPatterns = [
+    { w: 2, re: /inscr[ií]b|inscripci[oó]n|inscribite|anotate|anotarte/i },
+    { w: 2, re: /\bcursos?\b|capacitaci[oó]n|capacitaciones|capacitarte|\btalleres?\b|\bwebinars?\b|\bdiplomatura\b|\bseminario\b|\bmaster\s?class\b|\bbootcamp\b/i },
+    { w: 2, re: /municipalidad|escuela de emprendedores|intendencia|gobierno de la (ciudad|provincia)/i },
+    { w: 2, re: /compart[ií] (esta|ésta) publicaci[oó]n|comparte esta publicaci[oó]n|seguinos|segu[ií]nos|link en bio/i },
+    { w: 2, re: /\/evento\/|\/cursos?\b|\/capacitaciones\.|capacitaciones\./i },
+    { w: 1, re: /\beventos?\b|\bcharla\b|\bconferencia\b|\bferia\b|\bexpo\b|\bexposici[oó]n\b/i },
+    { w: 1, re: /gratuit[oa]s?\b|cupos limitados|entrada libre|informes e inscripciones|\bnewsletter\b|\bpodcast\b/i },
+    { w: 1, re: /\baprend[eé]\b|\baprender\b|\boficio\b|\bemprendedores?\b/i },
+    { w: 1, re: /\bconcurso\b|\bcasting\b|\baudici[oó]n\b|\bespect[aá]culo\b/i }
+  ];
+  const jobPatterns = [
+    { w: 2, re: /buscamos|b[uú]squeda|vacante|se requiere|se necesita|seleccionamos|incorporamos|contratamos|convocatoria|personal para|\bpuesto\b|oferta laboral|reclutamiento/i },
+    { w: 2, re: /postulaci[oó]n|postulate|postularse|enviar (tu |su )?cv|envi[aá] (tu |su )?cv|enviar curr[ií]culum|adjuntar cv|remitir cv|importante empresa|consultora/i },
+    { w: 1, re: /experiencia|requisitos?|horario|jornada|full time|part time|medio turno|sueldo|salario|remuneraci[oó]n|contrato|beneficios/i },
+    { w: 1, re: /disponibilidad|tareas|responsabilidades|conocimientos|excel|office|administrativ|recepcionista|secretaria|admisi[oó]n|atenci[oó]n al cliente|data entry/i },
+    { w: 1, re: /\bempleo\b|\btrabajo\b|\bpersonal\b|\bempresa\b|\bzona\b|\bcargo\b|\brelaci[oó]n de dependencia\b/i }
+  ];
+  const promoScore = promoPatterns.reduce((s, p) => s + (p.re.test(text) ? p.w : 0), 0);
+  const jobScore = jobPatterns.reduce((s, p) => s + (p.re.test(text) ? p.w : 0), 0);
+  const looksNonJob = promoScore >= 2 && promoScore >= jobScore;
+  const lacksJobIntent = jobScore < 2;
+
+  if (looksNonJob || lacksJobIntent) {
+    console.log(
+      `[AI-LOCAL] Aviso descartado (promoScore=${promoScore}, jobScore=${jobScore}): ${text.slice(0, 80).replace(/\s+/g, ' ')}`
+    );
+    return {
+      isJobOffer: false,
+      matchScore: 0,
+      matchReason: looksNonJob
+        ? 'El aviso parece un curso, capacitación o evento, no una oferta laboral.'
+        : 'No se detectan señales suficientes de una oferta laboral.',
+      jobDetails: {
+        title: '',
+        company: '',
+        location: '',
+        zoneValid: false,
+        schedule: '',
+        contactEmail,
+        emailSubject: cleanedSubject,
+        contactPhone,
+        applyUrl
+      },
+      tailoredCV: null,
+      applicationMessages: null,
+      usedEngine: 'local-smart-rules'
+    };
+  }
+
   // Detectar zona
   const zonasOeste = [
     'ciudadela', 'ramos mejia', 'ramos mejía', 'haedo', 'moron', 'morón', 'castelar',
@@ -79,7 +174,14 @@ function analyzeWithLocalEngine(rawText, profile) {
     'congreso', 'recoleta', 'colegiales', 'chacarita', 'paternal', 'villa urquiza', 'villa crespo',
     'boedo', 'parque patricios', 'mataderos', 'villa luro', 'monte castro', 'nuñez', 'núñez', 'retiro', 'puerto madero'
   ];
-  const zonasLejanas = ['la plata', 'pilar', 'escobar', 'tigre', 'quilmes', 'berazategui', 'florencio varela', 'ezeiza', 'cañuelas'];
+  const zonasLejanas = [
+    'la plata', 'pilar', 'escobar', 'tigre', 'quilmes', 'berazategui', 'florencio varela', 'ezeiza', 'cañuelas',
+    'salta', 'mendoza', 'tucumán', 'tucuman', 'córdoba', 'cordoba', 'rosario', 'santa fe', 'mar del plata',
+    'misiones', 'neuquén', 'neuquen', 'chaco', 'corrientes', 'entre ríos', 'entre rios', 'jujuy',
+    'santiago del estero', 'san juan', 'san luis', 'la pampa', 'río negro', 'rio negro', 'chubut', 'santa cruz',
+    'tierra del fuego', 'formosa', 'catamarca', 'la rioja', 'posadas', 'resistencia', 'paraná', 'parana',
+    'bahía blanca', 'bahia blanca'
+  ];
 
   let detectedZone = 'Buenos Aires (AMBA)';
   let zoneValid = true;
@@ -414,11 +516,14 @@ async function analyzeOfferAndTailorCV({ text = '', imageBuffer = null, imageMim
   const apiKey = process.env.GEMINI_API_KEY;
 
   if (!apiKey) {
+    if (!String(text || '').trim() && imageBuffer) {
+      return unanalyzableOffer('No se pudo analizar el flyer: falta configurar la IA (GEMINI_API_KEY).');
+    }
     return analyzeWithLocalEngine(text, profile);
   }
 
   try {
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = new GoogleGenAI({ apiKey, httpOptions: { timeout: GEMINI_TIMEOUT_MS } });
 
     const systemPrompt = `Sos un asistente experto en Recursos Humanos y Empleabilidad en Buenos Aires, Argentina.
 Tu misión es ayudar a postular a Antonella Solange Fernández a ofertas laborales publicadas en canales de WhatsApp y portales de empleo.
@@ -428,7 +533,7 @@ ${JSON.stringify(profile, null, 2)}
 
 INSTRUCCIONES CLAVE:
 1. Analizá el aviso laboral (texto y/o imagen flyer).
-2. Determiná si es una oferta laboral real (isJobOffer: true/false).
+2. Determiná si es una oferta laboral real (isJobOffer: true/false). Si es un curso, taller, capacitación, evento, feria, inscripción o aviso institucional/comunitario (aunque sea sobre empleo o emprendedores), devolvé isJobOffer:false con matchScore:0.
 3. Calculá un matchScore (0 a 100) evaluando:
    - Puestos ideales (85-100 pts): Recepcionista (clínicas, sanatorios, consultorios, centros médicos, estética, odontología, empresas), Admisión de pacientes, Guardia/Internación, Secretaria, Administrativa, Data Entry, Atención al cliente, Recepción comercial.
    - Zonas ideales: Ella vive en Ciudadela (pegado a Liniers / Gral. Paz / Ramos Mejía). Le sirven ofertas en CABA (Capital Federal), GBA Zona Oeste y Remoto. Si queda muy lejos (ej: La Plata, Pilar, Quilmes), bajá el matchScore y avisá en matchReason.
@@ -511,29 +616,76 @@ Respondé ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
         : 'Analizá la imagen de este flyer de búsqueda laboral en Buenos Aires y extraé todos los datos.'
     );
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents,
-      config: {
-        systemInstruction: systemPrompt,
-        responseMimeType: 'application/json',
-        temperature: 0.25
+    const models = getGeminiModels();
+    const errors = [];
+
+    for (const model of models) {
+      for (let attempt = 1; attempt <= GEMINI_MAX_ATTEMPTS; attempt++) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction: systemPrompt,
+              responseMimeType: 'application/json',
+              temperature: 0.25
+            }
+          });
+
+          const rawJson = String(response.text || '')
+            .trim()
+            .replace(/^```(?:json)?\s*/i, '')
+            .replace(/```\s*$/i, '')
+            .trim();
+          if (!rawJson) throw new Error('respuesta vacía de Gemini');
+          const parsed = JSON.parse(rawJson);
+
+          if (parsed?.jobDetails?.contactPhone) {
+            parsed.jobDetails.contactPhone = normalizeArgentinePhone(parsed.jobDetails.contactPhone);
+          }
+
+          parsed.usedEngine = model;
+          if (errors.length) parsed.geminiFallbackFrom = errors.join(' | ');
+          return parsed;
+        } catch (err) {
+          const msg = String((err && err.message) || err || 'error desconocido');
+          errors.push(`${model}#${attempt}: ${msg.slice(0, 180)}`);
+          // Reintentar el mismo modelo solo si el error fue rápido (503/429/caída);
+          // si fue timeout/deadline conviene pasar enseguida al modelo siguiente.
+          const busy = /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|\b50[02]\b|overloaded|high demand/i.test(msg);
+          if (busy && attempt < GEMINI_MAX_ATTEMPTS) {
+            await sleep(1200 * attempt);
+            continue;
+          }
+          console.warn(`[AI] ${model} falló (intento ${attempt}): ${msg.slice(0, 180)}`);
+          break; // probar con el siguiente modelo
+        }
       }
-    });
-
-    const rawJson = response.text;
-    const parsed = JSON.parse(rawJson);
-
-    if (parsed?.jobDetails?.contactPhone) {
-      parsed.jobDetails.contactPhone = normalizeArgentinePhone(parsed.jobDetails.contactPhone);
     }
 
-    parsed.usedEngine = 'gemini-3.8-flash';
-    return parsed;
-  } catch (err) {
-    console.error('Error en Gemini API, usando motor local inteligente:', err.message);
+    const errorSummary = errors.join(' | ');
+    console.error('Error en Gemini API, usando motor local inteligente:', errorSummary);
+    if (!String(text || '').trim() && imageBuffer) {
+      // Sin texto y con la IA caída no hay forma de saber si el flyer es una oferta real.
+      return unanalyzableOffer(
+        'No se pudo analizar el flyer porque la IA no está disponible en este momento.',
+        errorSummary
+      );
+    }
     const fallback = analyzeWithLocalEngine(text, profile);
-    fallback.geminiError = err.message;
+    fallback.geminiError = errorSummary;
+    return fallback;
+  } catch (err) {
+    const msg = String((err && err.message) || err || 'error desconocido');
+    console.error('Error inesperado analizando aviso, usando motor local inteligente:', msg);
+    if (!String(text || '').trim() && imageBuffer) {
+      return unanalyzableOffer(
+        'No se pudo analizar el flyer porque la IA no está disponible en este momento.',
+        msg
+      );
+    }
+    const fallback = analyzeWithLocalEngine(text, profile);
+    fallback.geminiError = msg;
     return fallback;
   }
 }
